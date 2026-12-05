@@ -1,0 +1,28 @@
+name: GlassVRClient
+options:
+  bundleIdPrefix: com.glassvr
+  deploymentTarget:
+    iOS: "15.0"
+targets:
+  GlassVRClient:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    info:
+      path: Resources/Info.plist
+      properties:
+        CFBundleDisplayName: GlassVRClient
+        UIStatusBarHidden: true
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSLocalNetworkUsageDescription: "Receives low-latency VR video stream from your Windows PC."
+    settings:
+      base:
+        SWIFT_VERSION: "5.0"
+        PRODUCT_BUNDLE_IDENTIFIER: com.glassvr.client
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        CODE_SIGN_IDENTITY: ""
