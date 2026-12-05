@@ -65,20 +65,14 @@ final class StereoRenderer: NSObject, MTKViewDelegate {
             return
         }
 
-        let w = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
-        let h = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
-        var cvY: CVMetalTexture?
-        var cvCbCr: CVMetalTexture?
+        let w = CVPixelBufferGetWidth(pixelBuffer)
+        let h = CVPixelBufferGetHeight(pixelBuffer)
+        var cvTex: CVMetalTexture?
+        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pixelBuffer, nil, .bgra8Unorm, w, h, 0, &cvTex)
 
-        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pixelBuffer, nil, .r8Unorm, w, h, 0, &cvY)
-        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pixelBuffer, nil, .rg8Unorm, w / 2, h / 2, 1, &cvCbCr)
-
-        if let cvY, let cvCbCr,
-           let texY = CVMetalTextureGetTexture(cvY),
-           let texCbCr = CVMetalTextureGetTexture(cvCbCr) {
+        if let cvTex, let tex = CVMetalTextureGetTexture(cvTex) {
             enc.setRenderPipelineState(pipeline)
-            enc.setFragmentTexture(texY, index: 0)
-            enc.setFragmentTexture(texCbCr, index: 1)
+            enc.setFragmentTexture(tex, index: 0)
             enc.setFragmentBytes(&uniforms, length: MemoryLayout<StereoUniforms>.stride, index: 0)
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         }

@@ -3,7 +3,7 @@ import SwiftUI
 struct ContentView: View {
     @StateObject private var receiver = VideoStreamReceiver()
     @StateObject private var poseStreamer = ARKitPoseStreamer()
-    @State private var pcHost = "192.168.1.10"
+    @State private var pcHost = "192.168.8.137"
     @State private var showOverlay = true
 
     var body: some View {

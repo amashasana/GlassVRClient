@@ -6,6 +6,7 @@ import CoreVideo
 
 final class VideoStreamReceiver: ObservableObject {
     @Published var statusText = "Disconnected"
+    @Published var decodedFrames: UInt64 = 0
 
     var onFrame: ((CVPixelBuffer) -> Void)?
 
@@ -21,10 +22,16 @@ final class VideoStreamReceiver: ObservableObject {
     func connect(host: String, port: UInt16 = 8554) {
         disconnect()
         guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
-        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+        let tcpOpts = NWProtocolTCP.Options()
+        tcpOpts.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcpOpts)
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
         connection = conn
 
-        DispatchQueue.main.async { self.statusText = "Connecting..." }
+        DispatchQueue.main.async {
+            self.statusText = "Connecting..."
+            self.decodedFrames = 0
+        }
 
         conn.stateUpdateHandler = { [weak self] state in
             DispatchQueue.main.async {
@@ -90,12 +97,8 @@ final class VideoStreamReceiver: ObservableObject {
             var i = offset
             while i <= count - 3 {
                 if bytes[i] == 0 && bytes[i + 1] == 0 {
-                    if bytes[i + 2] == 1 {
-                        return (i, i + 3)
-                    }
-                    if i <= count - 4 && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
-                        return (i, i + 4)
-                    }
+                    if bytes[i + 2] == 1 { return (i, i + 3) }
+                    if i <= count - 4 && bytes[i + 2] == 0 && bytes[i + 3] == 1 { return (i, i + 4) }
                 }
                 i += 1
             }
@@ -109,11 +112,15 @@ final class VideoStreamReceiver: ObservableObject {
 
         switch nalType {
         case 7:
-            sps = nal
-            setupDecoderIfReady()
+            if sps != nal {
+                sps = nal
+                setupDecoderIfReady()
+            }
         case 8:
-            pps = nal
-            setupDecoderIfReady()
+            if pps != nal {
+                pps = nal
+                setupDecoderIfReady()
+            }
         case 1, 5:
             decodeFrame(nal)
         default:
@@ -149,24 +156,16 @@ final class VideoStreamReceiver: ObservableObject {
         }
 
         let attrs: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
             kCVPixelBufferMetalCompatibilityKey as String: true
         ]
         var session: VTDecompressionSession?
-        var cb = VTDecompressionOutputCallbackRecord(
-            decompressionOutputCallback: { refCon, _, status, _, imageBuffer, _, _ in
-                guard status == noErr, let refCon, let pixelBuffer = imageBuffer else { return }
-                let receiver = Unmanaged<VideoStreamReceiver>.fromOpaque(refCon).takeUnretainedValue()
-                receiver.onFrame?(pixelBuffer)
-            },
-            decompressionOutputRefCon: Unmanaged.passUnretained(self).toOpaque()
-        )
         VTDecompressionSessionCreate(
             allocator: kCFAllocatorDefault,
             formatDescription: format,
             decoderSpecification: nil,
             imageBufferAttributes: attrs as CFDictionary,
-            outputCallback: &cb,
+            outputCallback: nil,
             decompressionSessionOut: &session
         )
         decompressionSession = session
@@ -218,13 +217,18 @@ final class VideoStreamReceiver: ObservableObject {
         )
         guard let sampleBuffer else { return }
 
-        var flagsOut: VTDecodeInfoFlags = []
         VTDecompressionSessionDecodeFrame(
             session,
             sampleBuffer: sampleBuffer,
             flags: [._EnableAsynchronousDecompression],
-            frameRefcon: nil,
-            infoFlagsOut: &flagsOut
-        )
+            infoFlagsOut: nil
+        ) { [weak self] status, _, imageBuffer, _, _ in
+            if status == noErr, let pb = imageBuffer {
+                self?.onFrame?(pb)
+                DispatchQueue.main.async {
+                    self?.decodedFrames &+= 1
+                }
+            }
+        }
     }
 }

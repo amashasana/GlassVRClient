@@ -33,8 +33,7 @@ vertex VertexOut stereoVertex(uint vid [[vertex_id]]) {
 
 fragment float4 stereoFragment(
     VertexOut in [[stage_in]],
-    texture2d<float> texY [[texture(0)]],
-    texture2d<float> texCbCr [[texture(1)]],
+    texture2d<float> tex [[texture(0)]],
     constant StereoUniforms &u [[buffer(0)]]
 ) {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
@@ -53,14 +52,5 @@ fragment float4 stereoFragment(
     }
 
     float2 sbsUV = float2(isRight ? (0.5 + warped.x * 0.5) : (warped.x * 0.5), warped.y);
-
-    float y = texY.sample(s, sbsUV).r;
-    float2 cbcr = texCbCr.sample(s, sbsUV).rg - float2(0.5, 0.5);
-
-    float yScaled = 1.1643 * (y - 0.0625);
-    float r = yScaled + 1.7927 * cbcr.y;
-    float g = yScaled - 0.2132 * cbcr.x - 0.5329 * cbcr.y;
-    float b = yScaled + 2.1124 * cbcr.x;
-
-    return float4(clamp(float3(r, g, b), 0.0, 1.0), 1.0);
+    return tex.sample(s, sbsUV);
 }
