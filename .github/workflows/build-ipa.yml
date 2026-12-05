@@ -1,0 +1,43 @@
+name: Build Unsigned iOS IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Build Unsigned Archive
+        run: |
+          xcodebuild -project ARKitVRStreamer.xcodeproj \
+            -scheme ARKitVRStreamer \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/ARKitVRStreamer.xcarchive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            archive
+
+      - name: Package Unsigned IPA for Sideloadly
+        run: |
+          mkdir -p Payload
+          cp -r build/ARKitVRStreamer.xcarchive/Products/Applications/ARKitVRStreamer.app Payload/
+          zip -r ARKitVRStreamer-unsigned.ipa Payload
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ARKitVRStreamer-unsigned-ipa
+          path: ARKitVRStreamer-unsigned.ipa

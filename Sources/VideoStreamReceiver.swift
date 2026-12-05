@@ -1,141 +1,265 @@
-import Foundation
-import Network
-import VideoToolbox
 import CoreMedia
-import CoreVideo
+import Darwin
+import Foundation
+import VideoToolbox
 
 final class VideoStreamReceiver: ObservableObject {
-    @Published var statusText = "Disconnected"
     @Published var decodedFrames: UInt64 = 0
+    @Published var streamResolution: String = "Waiting..."
 
-    var onFrame: ((CVPixelBuffer) -> Void)?
+    var onPixelBuffer: ((CVPixelBuffer) -> Void)?
 
-    private var connection: NWConnection?
-    private let queue = DispatchQueue(label: "vr.video.receiver", qos: .userInteractive)
-    private var buffer = Data()
+    private var sockFD: Int32 = -1
+    private let stateLock = NSLock()
+    private var running = false
+    private let rxQueue = DispatchQueue(label: "arkit.video.rx", qos: .userInteractive)
+
+    private struct FrameAssembly {
+        var totalChunks: UInt16
+        var chunks: [UInt16: Data]
+    }
+    private var currentFrameId: UInt32 = UInt32.max
+    private var assembly = FrameAssembly(totalChunks: 0, chunks: [:])
+    private var localDecodedCount: UInt64 = 0
 
     private var sps: Data?
     private var pps: Data?
     private var formatDesc: CMVideoFormatDescription?
     private var decompressionSession: VTDecompressionSession?
 
-    func connect(host: String, port: UInt16 = 8554) {
-        disconnect()
-        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
-        let tcpOpts = NWProtocolTCP.Options()
-        tcpOpts.noDelay = true
-        let params = NWParameters(tls: nil, tcp: tcpOpts)
-        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
-        connection = conn
+    func start(port: UInt16 = 9945) {
+        stop()
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return }
+
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var rcvBuf: Int32 = 512 * 1024
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: 0, tv_usec: 100_000)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr = in_addr(s_addr: INADDR_ANY)
+
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0 else {
+            Darwin.close(fd)
+            return
+        }
+
+        stateLock.lock()
+        sockFD = fd
+        running = true
+        localDecodedCount = 0
+        stateLock.unlock()
+
+        rxQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.currentFrameId = UInt32.max
+            self.assembly = FrameAssembly(totalChunks: 0, chunks: [:])
+        }
 
         DispatchQueue.main.async {
-            self.statusText = "Connecting..."
             self.decodedFrames = 0
+            self.streamResolution = "Waiting..."
         }
 
-        conn.stateUpdateHandler = { [weak self] state in
-            DispatchQueue.main.async {
-                switch state {
-                case .ready: self?.statusText = "Connected"
-                case .failed(let err): self?.statusText = "Failed: \(err.localizedDescription)"
-                case .cancelled: self?.statusText = "Disconnected"
-                default: break
+        rxQueue.async { [weak self] in
+            self?.recvLoop()
+        }
+    }
+
+    func stop() {
+        stateLock.lock()
+        running = false
+        let fd = sockFD
+        sockFD = -1
+        stateLock.unlock()
+
+        if fd >= 0 {
+            Darwin.shutdown(fd, SHUT_RD)
+            Darwin.close(fd)
+        }
+        rxQueue.async { [weak self] in
+            guard let self = self else { return }
+            if let s = self.decompressionSession {
+                VTDecompressionSessionInvalidate(s)
+                self.decompressionSession = nil
+            }
+            self.formatDesc = nil
+            self.sps = nil
+            self.pps = nil
+        }
+    }
+
+    private func recvLoop() {
+        var buf = [UInt8](repeating: 0, count: 2048)
+        while true {
+            stateLock.lock()
+            let active = running
+            let fd = sockFD
+            stateLock.unlock()
+            if !active || fd < 0 { break }
+
+            let n = Darwin.recv(fd, &buf, buf.count, 0)
+            if n > 12 {
+                handleChunk(Data(buf[0..<n]))
+            } else if n < 0 {
+                let err = errno
+                if err == EAGAIN || err == EWOULDBLOCK || err == EINTR {
+                    continue
                 }
-            }
-        }
-
-        conn.start(queue: queue)
-        receiveLoop(conn)
-    }
-
-    func disconnect() {
-        connection?.cancel()
-        connection = nil
-        buffer.removeAll()
-        if let session = decompressionSession {
-            VTDecompressionSessionInvalidate(session)
-            decompressionSession = nil
-        }
-        formatDesc = nil
-        sps = nil
-        pps = nil
-    }
-
-    private func receiveLoop(_ conn: NWConnection) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
-            guard let self else { return }
-            if let data, !data.isEmpty {
-                self.buffer.append(data)
-                self.extractNALUnits()
-            }
-            if error == nil && !isComplete {
-                self.receiveLoop(conn)
+                break
             }
         }
     }
 
-    private func extractNALUnits() {
-        while let firstStart = findStartCode(in: buffer, from: 0) {
-            let nalStart = firstStart.end
-            guard let nextStart = findStartCode(in: buffer, from: nalStart) else {
-                if firstStart.start > 0 {
-                    buffer.removeSubrange(0..<firstStart.start)
-                }
+    private func handleChunk(_ data: Data) {
+        let magic = data.withUnsafeBytes { $0.load(fromByteOffset: 0, as: UInt32.self) }
+        guard magic == 0x56494430 else { return }
+
+        let frameId = data.withUnsafeBytes { $0.load(fromByteOffset: 4, as: UInt32.self) }
+        let chunkIdx = data.withUnsafeBytes { $0.load(fromByteOffset: 8, as: UInt16.self) }
+        let totalChunks = data.withUnsafeBytes { $0.load(fromByteOffset: 10, as: UInt16.self) }
+        guard totalChunks > 0, chunkIdx < totalChunks else { return }
+        let payload = data.subdata(in: 12..<data.count)
+
+        if currentFrameId != UInt32.max {
+            let delta = Int32(bitPattern: frameId &- currentFrameId)
+            let isRestart = (frameId <= 3 && currentFrameId > 30)
+            if delta < 0 && !isRestart {
                 return
             }
-            let nal = buffer.subdata(in: nalStart..<nextStart.start)
-            buffer.removeSubrange(0..<nextStart.start)
-            handleNAL(nal)
+        }
+        if frameId != currentFrameId {
+            currentFrameId = frameId
+            assembly = FrameAssembly(totalChunks: totalChunks, chunks: [:])
+        }
+        assembly.chunks[chunkIdx] = payload
+
+        if assembly.chunks.count == Int(assembly.totalChunks) {
+            var full = Data()
+            for i in 0..<assembly.totalChunks {
+                guard let part = assembly.chunks[i] else { return }
+                full.append(part)
+            }
+            assembly.chunks.removeAll(keepingCapacity: true)
+            decodeAnnexB(full)
         }
     }
 
-    private func findStartCode(in data: Data, from offset: Int) -> (start: Int, end: Int)? {
-        let count = data.count
-        guard count >= offset + 3 else { return nil }
-        return data.withUnsafeBytes { raw in
-            let bytes = raw.bindMemory(to: UInt8.self)
-            var i = offset
-            while i <= count - 3 {
-                if bytes[i] == 0 && bytes[i + 1] == 0 {
-                    if bytes[i + 2] == 1 { return (i, i + 3) }
-                    if i <= count - 4 && bytes[i + 2] == 0 && bytes[i + 3] == 1 { return (i, i + 4) }
+    private func decodeAnnexB(_ annexB: Data) {
+        let nalus = splitNALUs(annexB)
+        var videoNalus: [Data] = []
+        var paramsUpdated = false
+
+        for nalu in nalus {
+            guard let firstByte = nalu.first else { continue }
+            let naluType = firstByte & 0x1F
+            if naluType == 7 {
+                if sps != nalu { sps = nalu; paramsUpdated = true }
+            } else if naluType == 8 {
+                if pps != nalu { pps = nalu; paramsUpdated = true }
+            } else if naluType == 1 || naluType == 5 {
+                videoNalus.append(nalu)
+            }
+        }
+
+        if paramsUpdated, let sps = sps, let pps = pps {
+            recreateDecoder(sps: sps, pps: pps)
+        }
+        guard let session = decompressionSession, let fmt = formatDesc, !videoNalus.isEmpty else { return }
+
+        var avcc = Data()
+        for nalu in videoNalus {
+            var lenBE = UInt32(nalu.count).bigEndian
+            withUnsafeBytes(of: &lenBE) { avcc.append(contentsOf: $0) }
+            avcc.append(nalu)
+        }
+
+        var blockBuf: CMBlockBuffer?
+        let count = avcc.count
+        let status = avcc.withUnsafeMutableBytes { ptr -> OSStatus in
+            guard let base = ptr.baseAddress else { return -1 }
+            var buf: CMBlockBuffer?
+            let s = CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault,
+                memoryBlock: nil,
+                blockLength: count,
+                blockAllocator: kCFAllocatorDefault,
+                customBlockSource: nil,
+                offsetToData: 0,
+                dataLength: count,
+                flags: 0,
+                blockBufferOut: &buf
+            )
+            if s == kCMBlockBufferNoErr, let b = buf {
+                CMBlockBufferReplaceDataBytes(with: base, blockBuffer: b, offsetIntoDestination: 0, dataLength: count)
+            }
+            blockBuf = buf
+            return s
+        }
+        guard status == kCMBlockBufferNoErr, let block = blockBuf else { return }
+
+        var sampleBuf: CMSampleBuffer?
+        var sampleSize = count
+        let sampleStatus = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: block,
+            formatDescription: fmt,
+            sampleCount: 1,
+            sampleTimingEntryCount: 0,
+            sampleTimingArray: nil,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: &sampleSize,
+            sampleBufferOut: &sampleBuf
+        )
+        guard sampleStatus == noErr, let sample = sampleBuf else { return }
+
+        VTDecompressionSessionDecodeFrame(
+            session,
+            sampleBuffer: sample,
+            flags: [._EnableAsynchronousDecompression],
+            infoFlagsOut: nil
+        ) { [weak self] status, _, imageBuffer, _, _ in
+            guard let self = self, status == noErr, let pb = imageBuffer else { return }
+            self.onPixelBuffer?(pb)
+            self.stateLock.lock()
+            self.localDecodedCount &+= 1
+            let countSnap = self.localDecodedCount
+            self.stateLock.unlock()
+
+            if countSnap % 15 == 0 {
+                let w = CVPixelBufferGetWidth(pb)
+                let h = CVPixelBufferGetHeight(pb)
+                DispatchQueue.main.async {
+                    self.decodedFrames = countSnap
+                    self.streamResolution = "\(w)x\(h)"
                 }
-                i += 1
             }
-            return nil
         }
     }
 
-    private func handleNAL(_ nal: Data) {
-        guard let firstByte = nal.first else { return }
-        let nalType = firstByte & 0x1F
-
-        switch nalType {
-        case 7:
-            if sps != nal {
-                sps = nal
-                setupDecoderIfReady()
-            }
-        case 8:
-            if pps != nal {
-                pps = nal
-                setupDecoderIfReady()
-            }
-        case 1, 5:
-            decodeFrame(nal)
-        default:
-            break
+    private func recreateDecoder(sps: Data, pps: Data) {
+        if let old = decompressionSession {
+            VTDecompressionSessionInvalidate(old)
+            decompressionSession = nil
         }
-    }
-
-    private func setupDecoderIfReady() {
-        guard let sps, let pps else { return }
-        var newFormat: CMVideoFormatDescription?
-        let status = sps.withUnsafeBytes { spsPtr in
+        var desc: CMVideoFormatDescription?
+        let status: OSStatus = sps.withUnsafeBytes { spsPtr in
             pps.withUnsafeBytes { ppsPtr in
                 let ptrs = [
-                    spsPtr.bindMemory(to: UInt8.self).baseAddress!,
-                    ppsPtr.bindMemory(to: UInt8.self).baseAddress!
+                    spsPtr.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                    ppsPtr.baseAddress!.assumingMemoryBound(to: UInt8.self)
                 ]
                 let sizes = [sps.count, pps.count]
                 return CMVideoFormatDescriptionCreateFromH264ParameterSets(
@@ -144,16 +268,12 @@ final class VideoStreamReceiver: ObservableObject {
                     parameterSetPointers: ptrs,
                     parameterSetSizes: sizes,
                     nalUnitHeaderLength: 4,
-                    formatDescriptionOut: &newFormat
+                    formatDescriptionOut: &desc
                 )
             }
         }
-        guard status == noErr, let format = newFormat else { return }
-        formatDesc = format
-
-        if let old = decompressionSession {
-            VTDecompressionSessionInvalidate(old)
-        }
+        guard status == noErr, let validDesc = desc else { return }
+        formatDesc = validDesc
 
         let attrs: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
@@ -162,73 +282,39 @@ final class VideoStreamReceiver: ObservableObject {
         var session: VTDecompressionSession?
         VTDecompressionSessionCreate(
             allocator: kCFAllocatorDefault,
-            formatDescription: format,
+            formatDescription: validDesc,
             decoderSpecification: nil,
             imageBufferAttributes: attrs as CFDictionary,
             outputCallback: nil,
             decompressionSessionOut: &session
         )
+        if let s = session {
+            VTSessionSetProperty(s, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        }
         decompressionSession = session
     }
 
-    private func decodeFrame(_ nal: Data) {
-        guard let session = decompressionSession, let formatDesc else { return }
-        var lengthBE = UInt32(nal.count).bigEndian
-        var avcc = Data(bytes: &lengthBE, count: 4)
-        avcc.append(nal)
-
-        var blockBuffer: CMBlockBuffer?
-        let totalLen = avcc.count
-        avcc.withUnsafeMutableBytes { ptr in
-            CMBlockBufferCreateWithMemoryBlock(
-                allocator: kCFAllocatorDefault,
-                memoryBlock: nil,
-                blockLength: totalLen,
-                blockAllocator: kCFAllocatorDefault,
-                customBlockSource: nil,
-                offsetToData: 0,
-                dataLength: totalLen,
-                flags: 0,
-                blockBufferOut: &blockBuffer
-            )
-            if let blockBuffer, let base = ptr.baseAddress {
-                CMBlockBufferReplaceDataBytes(
-                    with: base,
-                    blockBuffer: blockBuffer,
-                    offsetIntoDestination: 0,
-                    dataLength: totalLen
-                )
-            }
-        }
-        guard let blockBuffer else { return }
-
-        var sampleBuffer: CMSampleBuffer?
-        var sampleSize = totalLen
-        CMSampleBufferCreateReady(
-            allocator: kCFAllocatorDefault,
-            dataBuffer: blockBuffer,
-            formatDescription: formatDesc,
-            sampleCount: 1,
-            sampleTimingEntryCount: 0,
-            sampleTimingArray: nil,
-            sampleSizeEntryCount: 1,
-            sampleSizeArray: &sampleSize,
-            sampleBufferOut: &sampleBuffer
-        )
-        guard let sampleBuffer else { return }
-
-        VTDecompressionSessionDecodeFrame(
-            session,
-            sampleBuffer: sampleBuffer,
-            flags: [._EnableAsynchronousDecompression],
-            infoFlagsOut: nil
-        ) { [weak self] status, _, imageBuffer, _, _ in
-            if status == noErr, let pb = imageBuffer {
-                self?.onFrame?(pb)
-                DispatchQueue.main.async {
-                    self?.decodedFrames &+= 1
+    private func splitNALUs(_ data: Data) -> [Data] {
+        var result: [Data] = []
+        let bytes = [UInt8](data)
+        var i = 0
+        var start = -1
+        while i < bytes.count {
+            let is4 = (i + 3 < bytes.count && bytes[i] == 0 && bytes[i+1] == 0 && bytes[i+2] == 0 && bytes[i+3] == 1)
+            let is3 = (!is4 && i + 2 < bytes.count && bytes[i] == 0 && bytes[i+1] == 0 && bytes[i+2] == 1)
+            if is4 || is3 {
+                if start >= 0 && i > start {
+                    result.append(Data(bytes[start..<i]))
                 }
+                i += (is4 ? 4 : 3)
+                start = i
+            } else {
+                i += 1
             }
         }
+        if start >= 0 && start < bytes.count {
+            result.append(Data(bytes[start..<bytes.count]))
+        }
+        return result
     }
 }

@@ -1,0 +1,1 @@
+$u = New-Object System.Net.Sockets.UdpClient 9944; $ep = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Any, 0); "Listening..."; while($true){ $b = $u.Receive([ref]$ep); "Got $($b.Length) bytes from $($ep.Address)" } 

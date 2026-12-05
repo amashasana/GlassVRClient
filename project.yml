@@ -1,29 +1,21 @@
-name: GlassVRClient
+name: ARKitVRStreamer
 options:
-  bundleIdPrefix: com.glassvr
-  deploymentTarget:
-    iOS: "15.0"
+  bundleIdPrefix: com.diyvr
 targets:
-  GlassVRClient:
+  ARKitVRStreamer:
     type: application
     platform: iOS
+    deploymentTarget: "15.0"
     sources:
-      - path: Sources
-    info:
-      path: Resources/Info.plist
-      properties:
-        CFBundleDisplayName: GlassVRClient
-        UIStatusBarHidden: true
-        UILaunchScreen: {}
-        UISupportedInterfaceOrientations:
-          - UIInterfaceOrientationLandscapeLeft
-          - UIInterfaceOrientationLandscapeRight
-        NSLocalNetworkUsageDescription: "Receives VR video stream and sends ARKit tracking data to your Windows PC."
-        NSCameraUsageDescription: "Uses ARKit 6DoF world tracking and LiDAR for VR head and hand tracking."
+      - Sources
     settings:
       base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.diyvr.ARKitVRStreamer
         SWIFT_VERSION: "5.0"
-        PRODUCT_BUNDLE_IDENTIFIER: com.glassvr.client
-        CODE_SIGNING_ALLOWED: "NO"
-        CODE_SIGNING_REQUIRED: "NO"
-        CODE_SIGN_IDENTITY: ""
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIRequiresFullScreen: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationLandscapeLeft"
+        INFOPLIST_KEY_NSCameraUsageDescription: "ARKit requires camera access for 6DoF head tracking."
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Local network access is required to stream 6DoF head poses and low-latency stereo video with SteamVR."
