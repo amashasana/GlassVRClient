@@ -195,7 +195,11 @@ final class VideoStreamReceiver: ObservableObject {
             if let blockBuffer, let base = ptr.baseAddress {
                 CMBlockBufferReplaceDataBytes(
                     with: base,
+<<<<<<< HEAD
                     destinationBuffer: blockBuffer,
+=======
+                    blockBuffer: blockBuffer,
+>>>>>>> 13e4b4d (Initial GlassVRClient stereo receiver)
                     offsetIntoDestination: 0,
                     dataLength: totalLen
                 )
