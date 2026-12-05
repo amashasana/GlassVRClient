@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var receiver = VideoStreamReceiver()
+    @StateObject private var poseStreamer = ARKitPoseStreamer()
     @State private var pcHost = "192.168.1.10"
     @State private var showOverlay = true
 
@@ -15,13 +16,18 @@ struct ContentView: View {
                 HStack(spacing: 12) {
                     TextField("PC IP", text: $pcHost)
                         .textFieldStyle(.roundedBorder)
-                        .frame(width: 160)
+                        .frame(width: 150)
                     Button("Connect") {
                         receiver.connect(host: pcHost, port: 8554)
+                        poseStreamer.start(host: pcHost, port: 9900)
                         showOverlay = false
                     }
                     .buttonStyle(.borderedProminent)
-                    Text(receiver.statusText)
+                    Button("Recenter") {
+                        poseStreamer.recenter()
+                    }
+                    .buttonStyle(.bordered)
+                    Text("\(receiver.statusText) | \(poseStreamer.arStatus)")
                         .font(.caption)
                         .foregroundColor(.white)
                 }
@@ -32,5 +38,6 @@ struct ContentView: View {
             }
         }
         .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
+        .onDisappear { poseStreamer.stop() }
     }
 }

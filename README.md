@@ -1,6 +1,5 @@
-# GlassVRClient (iOS Stereo Receiver)
+# GlassVRClient (iOS Stereo + ARKit 6DoF)
 
-1. Push the contents of this folder to a GitHub repository.
-2. Open the **Actions** tab on GitHub and wait for **Build Unsigned iOS IPA** to finish.
-3. Download the `GlassVRClient-unsigned-ipa` artifact and extract `GlassVRClient-unsigned.ipa`.
-4. Sideload `GlassVRClient-unsigned.ipa` onto your iPhone 12 Pro using **Sideloadly**.
+1. Push the contents of this folder to GitHub.
+2. Download `GlassVRClient-unsigned.ipa` from **Actions -> Build Unsigned iOS IPA**.
+3. Sideload onto your iPhone 12 Pro via **Sideloadly**.

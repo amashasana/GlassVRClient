@@ -18,7 +18,8 @@ targets:
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        NSLocalNetworkUsageDescription: "Receives low-latency VR video stream from your Windows PC."
+        NSLocalNetworkUsageDescription: "Receives VR video stream and sends ARKit tracking data to your Windows PC."
+        NSCameraUsageDescription: "Uses ARKit 6DoF world tracking and LiDAR for VR head and hand tracking."
     settings:
       base:
         SWIFT_VERSION: "5.0"
